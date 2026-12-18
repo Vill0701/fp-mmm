@@ -308,7 +308,8 @@ button.link.line-remove { padding: 2px 0; color: var(--muted); font-weight: 400;
   .recap th, .recap td, .recap tfoot td { border: 0; padding: 2px 0; }
   .recap .no { display: none; }
   .recap .ref, .recap .name, .recap tfoot th { grid-column: 1 / -1; }
-  .recap .ref small { display: inline; margin-left: 8px; }
+  .recap .ref { white-space: normal; }
+  .recap .ref small { display: inline-block; margin-left: 8px; white-space: nowrap; }
   .recap .num { text-align: left; white-space: normal; }
   .recap .num::before { content: attr(data-label); display: block; color: var(--muted); font-size: 0.75rem; font-weight: 400; }
 }

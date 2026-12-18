@@ -1194,13 +1194,17 @@ const RECAP_AMOUNTS = [
   ["taxBaseSen", "Harga Jual", "DPP"],
   ["otherTaxBaseSen", "DPP Nilai Lain", null],
   ["vatSen", "PPN", "PPN"],
+  ["grossSen", "Harga Jual + PPN", "Total"],
 ];
+const grossOf = (taxBaseSen, vatSen) => (taxBaseSen == null || vatSen == null ? null : taxBaseSen + vatSen);
 
 function recapRow(f) {
   const { discountSen, taxBaseSen, otherTaxBaseSen, vatSen } = f.totals;
   const [level, label] = statusOf(f);
   const removed = f.removed.length ? `${f.removed.length} baris dihapus` : null;
-  return { number: f.number, date: f.date, buyerName: f.buyerName, discountSen, taxBaseSen, otherTaxBaseSen, vatSen, compared: f.compared, level, label, removed };
+  const adjusted = f.adjusted?.length ? "disesuaikan ke PPN invoice" : null;
+  const grossSen = grossOf(taxBaseSen, vatSen);
+  return { number: f.number, date: f.date, buyerName: f.buyerName, discountSen, taxBaseSen, otherTaxBaseSen, vatSen, grossSen, compared: f.compared, level, label, removed, adjusted };
 }
 
 /** Jumlah per kolom dari angka yang sudah dibulatkan per faktur, seperti total daftar faktur di Coretax. */
@@ -1244,6 +1248,7 @@ function recapTable(rows, { onPick } = {}) {
               h("small", {}, dateText(r.date)),
               r.level && r.level !== "ok" ? h("small", { class: `status ${r.level}` }, r.label) : null,
               r.removed ? h("small", {}, r.removed) : null,
+              r.adjusted ? h("small", { title: "Harga Jual per baris digeser sedikit supaya PPN sama dengan invoice. Rinciannya di kartu invoice." }, r.adjusted) : null,
             ),
             h("td", { class: "name" }, r.buyerName || "–"),
             RECAP_AMOUNTS.map((col) => amountCell(r, col)),
@@ -1273,9 +1278,9 @@ async function copyRecap(rows) {
   const total = (key) => String(recapTotal(rows, key) ?? "");
   const withDiscount = rows.some((r) => r.discountSen);
   const table = [
-    ["No", "Referensi", "Tanggal", "Nama Pembeli", "Harga Jual", ...(withDiscount ? ["Potongan Harga"] : []), "DPP Nilai Lain", "PPN"],
-    ...rows.map((r, i) => [i + 1, r.number, dateText(r.date), r.buyerName, amount(r.taxBaseSen), ...(withDiscount ? [amount(r.discountSen ?? 0)] : []), amount(r.otherTaxBaseSen), amount(r.vatSen)]),
-    ["", "Total", "", `${rows.length} faktur`, total("taxBaseSen"), ...(withDiscount ? [total("discountSen")] : []), total("otherTaxBaseSen"), total("vatSen")],
+    ["No", "Referensi", "Tanggal", "Nama Pembeli", "Harga Jual", ...(withDiscount ? ["Potongan Harga"] : []), "DPP Nilai Lain", "PPN", "Harga Jual + PPN"],
+    ...rows.map((r, i) => [i + 1, r.number, dateText(r.date), r.buyerName, amount(r.taxBaseSen), ...(withDiscount ? [amount(r.discountSen ?? 0)] : []), amount(r.otherTaxBaseSen), amount(r.vatSen), amount(r.grossSen)]),
+    ["", "Total", "", `${rows.length} faktur`, total("taxBaseSen"), ...(withDiscount ? [total("discountSen")] : []), total("otherTaxBaseSen"), total("vatSen"), total("grossSen")],
   ];
   // Sel yang diawali = + - @ dijalankan Excel sebagai rumus saat ditempel; diberi tanda kutip supaya tetap teks
   const cell = (c) => {
@@ -1509,7 +1514,7 @@ function historyFiles() {
 
 function historyTab() {
   const files = historyFiles();
-  const row = (r) => ({ number: r.number, date: r.invoiceDate, buyerName: r.buyer, discountSen: r.discountSen, taxBaseSen: r.taxBaseSen, otherTaxBaseSen: r.otherTaxBaseSen, vatSen: r.vatSen });
+  const row = (r) => ({ number: r.number, date: r.invoiceDate, buyerName: r.buyer, discountSen: r.discountSen, taxBaseSen: r.taxBaseSen, otherTaxBaseSen: r.otherTaxBaseSen, vatSen: r.vatSen, grossSen: grossOf(r.taxBaseSen, r.vatSen) });
   return [
     h("p", { class: "muted" }, "XML yang pernah dibuat, dari semua perangkat yang memakai data master ini; yang terbaru di atas. Rekapnya bisa dicocokkan dengan daftar faktur keluaran di Coretax."),
     searchBox("Cari nomor invoice atau nama pembeli"),

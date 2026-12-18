@@ -55,6 +55,57 @@ export function allocate(amountSen, weights) {
   return parts;
 }
 
+/**
+ * Harga termasuk PPN: geser Harga Jual (DPP) per baris supaya jumlah PPN tepat `vatTargetSen` (PPN invoice) dan
+ * jumlah Harga Jual, dibulatkan ke rupiah seperti di Coretax, sama dengan `baseTargetSen` (diusahakan tepat, boleh
+ * kurang dari Rp 0,50 darinya). Setiap baris tetap PPN = 12% × DPP Nilai Lain (dibulatkan ke rupiah). PPN invoice
+ * dibagi ke baris sesuai nilainya, lalu Harga Jual tiap baris dipilih di rentang yang menghasilkan bagian PPN itu.
+ * Hasil null kalau tidak ada pilihan yang memenuhi.
+ * Mengembalikan { lines, adjusted: [{ no, name, fromSen, toSen }] }.
+ */
+export function fitInclusive(lines, baseTargetSen, vatTargetSen, settings = DEFAULT_SETTINGS) {
+  const s = { ...DEFAULT_SETTINGS, ...settings };
+  const otherOf = (d) => mulDiv(d, s.otherBaseNum, s.otherBaseDen);
+  const vatOf = (d) => mulDiv(otherOf(d), s.vatRate, 100 * 100) * 100;
+  // DPP terkecil yang PPN-nya ≥ v (PPN naik seiring DPP)
+  const minFor = (v) => {
+    let lo = 0;
+    let hi = Math.max(100, Math.ceil((v * 100 * 2) / s.vatRate) + 10000);
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (vatOf(mid) >= v) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo;
+  };
+  if (vatTargetSen % 100 || !lines.length) return null; // PPN per baris selalu rupiah penuh
+  const vats = allocate(vatTargetSen, lines.map((l) => Math.max(l.taxBaseSen, 0)));
+  const ranges = vats.map((v) => [minFor(v), minFor(v + 100) - 1]);
+  if (ranges.some(([lo, hi]) => lo > hi)) return null;
+  const dpp = lines.map((l, i) => Math.min(Math.max(l.taxBaseSen, ranges[i][0]), ranges[i][1]));
+  let rest = baseTargetSen - dpp.reduce((a, b) => a + b, 0);
+  for (const i of lines.map((_, i) => i).sort((a, b) => lines[b].taxBaseSen - lines[a].taxBaseSen)) {
+    if (!rest) break;
+    const step = rest > 0 ? Math.min(rest, ranges[i][1] - dpp[i]) : -Math.min(-rest, dpp[i] - ranges[i][0]);
+    dpp[i] += step;
+    rest -= step;
+  }
+  if (rest < -49 || rest > 50) return null; // sisa < Rp 0,50: dibulatkan ke rupiah tetap sama
+
+  const adjusted = [];
+  const out = lines.map((l, i) => {
+    const d = dpp[i];
+    if (d === l.taxBaseSen) return l;
+    adjusted.push({ no: l.no, name: l.name, fromSen: l.taxBaseSen, toSen: d });
+    // Harga × Qty − Potongan = DPP. Tanpa potongan: harga per unit dibulatkan ke atas, sisanya jadi potongan kecil.
+    let priceSen = l.discountSen ? l.priceSen : Math.ceil(d / l.qty);
+    if (Math.round(priceSen * l.qty) < d) priceSen = Math.ceil(d / l.qty);
+    const discountSen = Math.round(priceSen * l.qty) - d;
+    return { ...l, priceSen, discountSen, taxBaseSen: d, otherTaxBaseSen: otherOf(d), vatSen: vatOf(d) };
+  });
+  return { lines: out, adjusted };
+}
+
 /** Apakah kolom Disc cocok dengan selisih Qty × Harga − Total Harga (rupiah per baris, per unit, atau persen). */
 function discountColumnMatches(line, lineDiscSen) {
   const text = line.disc.trim();
@@ -177,7 +228,7 @@ export function computeFaktur(invoice, master, settings = {}) {
     rows.push({ issues: [], incomplete: false, itemCode: s.shippingCode, name: s.shippingName, invoiceUnit: "", qty: 1, priceSen: toExcl(toSen(sum.shipping)), discountSen: 0 });
   }
 
-  const lines = rows.map((r) => {
+  let lines = rows.map((r) => {
     const item = master.items?.[r.itemCode] ?? {};
     const taxBaseSen = Math.round(r.priceSen * r.qty) - r.discountSen;
     const otherTaxBaseSen = mulDiv(taxBaseSen, s.otherBaseNum, s.otherBaseDen);
@@ -191,6 +242,29 @@ export function computeFaktur(invoice, master, settings = {}) {
       vatSen: mulDiv(otherTaxBaseSen, s.vatRate, 100 * 100) * 100, // PPN dibulatkan ke rupiah penuh
     };
   });
+
+  // Harga termasuk PPN: PPN dibulatkan per baris, jadi jumlahnya bisa meleset Rp 1–2 dari PPN invoice. Harga Jual
+  // per baris digeser sedikit supaya PPN = PPN invoice dan Harga Jual + PPN = total invoice (tiap baris tetap
+  // memenuhi rumus Coretax). Hanya kalau semua baris terbaca dan jumlahnya sama dengan Sub Total.
+  let adjusted = [];
+  if (inclusive && invoice.summary && linesTotal === toSen(sum.subTotal) && !lines.some((l) => l.incomplete)) {
+    const covered = sum.shipping && !vat.withShipping ? lines.slice(0, -1) : lines; // biaya kirim di luar PPN invoice tidak digeser
+    const grossSen = toSen(sum.subTotal - sum.discount + (vat.withShipping ? sum.shipping : 0));
+    const vatTargetSen = toSen(sum.ppn);
+    const vatNow = covered.reduce((a, l) => a + l.vatSen, 0);
+    const baseNow = Math.round(covered.reduce((a, l) => a + l.taxBaseSen, 0) / 100) * 100;
+    if (vatNow !== vatTargetSen || baseNow + vatNow !== grossSen) {
+      const fit = fitInclusive(covered, grossSen - vatTargetSen, vatTargetSen, s);
+      if (!fit) {
+        check("warn", `PPN invoice (${rupiah(vatTargetSen)}) tidak bisa didapat dari Harga Jual ${rupiah(grossSen - vatTargetSen)} dengan rumus 11% per baris, cek manual`, { summary: "ppn" });
+      } else {
+        lines = [...fit.lines, ...lines.slice(covered.length)];
+        adjusted = fit.adjusted;
+        const shifts = adjusted.map((a) => `${a.no ? `baris ${a.no}` : a.name} ${rupiah(a.fromSen)} → ${rupiah(a.toSen)}`).join("; ");
+        check("info", `Harga Jual disesuaikan supaya PPN sama dengan invoice (${rupiah(vatTargetSen)}): ${shifts}`);
+      }
+    }
+  }
 
   const totals = {
     discountSen: lines.reduce((a, l) => a + l.discountSen, 0),
@@ -206,21 +280,27 @@ export function computeFaktur(invoice, master, settings = {}) {
     const want = Math.round(wantSen / 100);
     compared.push({ label, sen, want, diff: Math.round(sen / 100) - want });
   };
-  if (vat.mode === "exclusive") {
-    const expectedBase = toSen(sum.subTotal - sum.discount + sum.shipping);
-    if (totals.taxBaseSen !== expectedBase) {
+  if (vat.mode !== "unknown") {
+    const shippingLine = sum.shipping ? lines.at(-1) : null;
+    const shippingOutside = shippingLine && !vat.withShipping; // biaya kirim yang tidak tercakup PPN invoice
+    const expectedVat = toSen(sum.ppn) + (shippingOutside ? shippingLine.vatSen : 0);
+    // Harga Jual: belum termasuk PPN = Sub Total − Diskon + biaya kirim; termasuk PPN = (yang tercakup PPN invoice) − PPN invoice
+    const expectedBase = inclusive
+      ? toSen(sum.subTotal - sum.discount + (vat.withShipping ? sum.shipping : 0) - sum.ppn) + (shippingOutside ? shippingLine.taxBaseSen : 0)
+      : toSen(sum.subTotal - sum.discount + sum.shipping);
+    if (!inclusive && totals.taxBaseSen !== expectedBase) {
       check("error", `Total DPP faktur (${rupiah(totals.taxBaseSen)}) tidak sama dengan invoice (${rupiah(expectedBase)})`, { summary: "subTotal" });
     }
     compare("DPP", totals.taxBaseSen, expectedBase);
-  }
-  if (vat.mode !== "unknown") {
-    const shippingLine = sum.shipping ? lines.at(-1) : null;
-    const expectedVat = toSen(sum.ppn) + (shippingLine && !vat.withShipping ? shippingLine.vatSen : 0);
     const diff = totals.vatSen - expectedVat;
     if (diff === 0) check("ok", `PPN faktur sama dengan invoice (${rupiah(totals.vatSen)})`);
     else if (Math.abs(diff) <= tolerance) check("info", `PPN faktur ${rupiah(totals.vatSen)}, selisih pembulatan ${rupiah(diff)} dari invoice`);
     else check("warn", `PPN faktur ${rupiah(totals.vatSen)} berbeda ${rupiah(diff)} dari invoice (${rupiah(expectedVat)})`, { summary: "ppn" });
     compare("PPN", totals.vatSen, expectedVat);
+    // Harga Jual + PPN, dibandingkan per rupiah: jumlah dua angka yang tampil di Coretax
+    const want = Math.round(expectedBase / 100) + Math.round(expectedVat / 100);
+    const got = Math.round(totals.taxBaseSen / 100) + Math.round(totals.vatSen / 100);
+    compared.push({ label: "Total", sen: totals.taxBaseSen + totals.vatSen, want, diff: got - want });
   }
 
   // 7. Data master: pembeli, kode barang, satuan
@@ -248,6 +328,7 @@ export function computeFaktur(invoice, master, settings = {}) {
     lines,
     totals,
     compared, // total faktur dibandingkan dengan invoice, untuk rekap
+    adjusted, // baris yang Harga Jualnya digeser supaya PPN sama dengan invoice (harga termasuk PPN)
     checks,
     flags: { lines: [...flags.lines], summary: [...flags.summary], header: [...flags.header] },
     removed: all.filter((l) => removed.has(l.pos)).map((l) => l.pos), // urutan baris invoice yang dihapus
