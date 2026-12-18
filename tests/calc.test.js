@@ -263,3 +263,75 @@ test("baris yang tidak bisa dipakai menahan faktur; setelah dihapus faktur siap 
   assert.ok(n.checks.some((c) => c.level === "info" && /LUNAS/.test(c.message)));
   assert.deepEqual(n.lines.map((l) => l.pos), [1, undefined]);
 });
+
+// ---------- harga termasuk PPN: PPN faktur mengikuti PPN invoice ----------
+const SELLER = { tin: NPWP, idtku: NPWP + "000000" };
+const lineRuleOk = (l) =>
+  l.discountSen >= 0 &&
+  Math.abs(Math.round(l.priceSen * l.qty) - l.discountSen - l.taxBaseSen) <= 1 &&
+  l.otherTaxBaseSen === mulDiv(l.taxBaseSen, 11, 12) &&
+  l.vatSen === mulDiv(l.otherTaxBaseSen, 12, 10000) * 100;
+const grossRupiah = (f) => Math.round(f.totals.taxBaseSen / 100) + f.totals.vatSen / 100;
+
+test("harga termasuk PPN, banyak baris: Harga Jual digeser supaya PPN sama dengan invoice", () => {
+  // Dihitung per baris PPN-nya 3.467, invoice 3.468
+  const inv = invoice([["A1", 1, "PCS", 5000], ["B2", 1, "KLG", 5000], ["A1", 1, "PCS", 25000]], { subTotal: 35000, ppn: 3468, total: 35000 });
+  const f = computeFaktur(inv, master);
+  assert.deepEqual(problems(f), []);
+  assert.equal(f.totals.vatSen, 346800);
+  assert.equal(grossRupiah(f), 35000);
+  assert.equal(Math.round(f.totals.taxBaseSen / 100), 31532);
+  assert.ok(f.lines.every(lineRuleOk));
+  assert.ok(f.adjusted.length > 0);
+  assert.ok(f.checks.some((c) => c.level === "info" && /disesuaikan/.test(c.message)));
+  assert.deepEqual(verifyXml(buildXml(SELLER, [f]), SELLER, [f]), []);
+});
+
+test("harga termasuk PPN yang sudah cocok tidak digeser", () => {
+  const f = computeFaktur(invoice([["A1", 1, "PCS", 230000]], { subTotal: 230000, ppn: 22793, total: 230000 }), master);
+  assert.deepEqual(f.adjusted, []);
+  assert.equal(f.totals.vatSen / 100, 22793);
+  assert.equal(grossRupiah(f), 230000);
+});
+
+test("harga termasuk PPN dengan qty lebih dari 1: potongan tetap tidak negatif", () => {
+  const inv = invoice([["A1", 3, "PCS", 5000], ["B2", 7, "KLG", 2500], ["A1", 1, "PCS", 25000]], { subTotal: 57500, ppn: Math.round((57500 * 11) / 111), total: 57500 });
+  const f = computeFaktur(inv, master);
+  assert.deepEqual(problems(f), []);
+  assert.equal(f.totals.vatSen / 100, inv.summary.ppn);
+  assert.equal(grossRupiah(f), 57500);
+  assert.ok(f.lines.every(lineRuleOk));
+  assert.deepEqual(verifyXml(buildXml(SELLER, [f]), SELLER, [f]), []);
+});
+
+test("PPN invoice yang tidak bisa didapat dari rumus 11% tidak dipaksakan", () => {
+  // 1 baris: PPN 22.792 masih dikenali sebagai harga termasuk PPN, tapi tidak ada Harga Jual yang 11%-nya 22.792 dan + PPN = 230.000
+  const f = computeFaktur(invoice([["A1", 1, "PCS", 230000]], { subTotal: 230000, ppn: 22792, total: 230000 }), master);
+  assert.equal(f.vatMode.mode, "inclusive");
+  assert.deepEqual(f.adjusted, []);
+  assert.ok(f.checks.some((c) => c.level === "warn" && /cek manual/.test(c.message)));
+});
+
+test("harga termasuk PPN, uji acak: PPN dan total selalu sama dengan invoice", () => {
+  let seed = 42;
+  const rand = (n) => ((seed = (seed * 1103515245 + 12345) % 2147483648) % n);
+  for (let k = 0; k < 300; k++) {
+    const lines = Array.from({ length: 1 + rand(11) }, () => ["A1", 1 + rand(4), "PCS", 500 * (1 + rand(200))]);
+    const subTotal = lines.reduce((a, [, q, , p]) => a + q * p, 0);
+    const ppn = Math.round((subTotal * 11) / 111);
+    const f = computeFaktur(invoice(lines, { subTotal, ppn, total: subTotal }), master);
+    assert.equal(f.totals.vatSen / 100, ppn, `invoice ${k}`);
+    assert.equal(grossRupiah(f), subTotal, `invoice ${k}`);
+    assert.ok(f.lines.every(lineRuleOk), `invoice ${k}`);
+    assert.deepEqual(verifyXml(buildXml(SELLER, [f]), SELLER, [f]), [], `invoice ${k}`);
+  }
+});
+
+test("harga termasuk PPN: Harga Jual bersen yang dibulatkan Coretax sudah pas, tidak digeser", () => {
+  // 318.000 → Harga Jual 286.486,49 (tampil 286.486), PPN 31.514: Harga Jual + PPN = 318.000
+  const f = computeFaktur(invoice([["A1", 1, "PCS", 318000]], { subTotal: 318000, ppn: 31514, total: 318000 }), master);
+  assert.deepEqual(problems(f), []);
+  assert.deepEqual(f.adjusted, []);
+  assert.equal(f.totals.vatSen / 100, 31514);
+  assert.equal(grossRupiah(f), 318000);
+});
