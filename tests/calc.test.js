@@ -115,13 +115,17 @@ test("total faktur dibandingkan dengan invoice untuk rekap, dibulatkan ke rupiah
   assert.deepEqual(f.compared, [
     { label: "DPP", sen: 17100000, want: 171000, diff: 0 },
     { label: "PPN", sen: 1881000, want: 18810, diff: 0 },
+    { label: "Total", sen: 18981000, want: 189810, diff: 0 },
   ]);
   // PPN invoice belum termasuk biaya kirim: PPN faktur = PPN invoice + PPN biaya kirim
   const ship = computeFaktur(invoice([["A1", 1, "PCS", 100000]], { subTotal: 100000, shipping: 10000, ppn: 11000, total: 121000 }), master);
-  assert.deepEqual(ship.compared.map((c) => [c.label, c.want, c.diff]), [["DPP", 110000, 0], ["PPN", 12100, 0]]);
-  // Harga termasuk PPN: DPP tidak tercetak di invoice, jadi hanya PPN yang dibandingkan
+  assert.deepEqual(ship.compared.map((c) => [c.label, c.want, c.diff]), [["DPP", 110000, 0], ["PPN", 12100, 0], ["Total", 122100, 0]]);
+  // Harga termasuk PPN: Harga Jual = total − PPN invoice, dan Harga Jual + PPN = total invoice
   const incl = computeFaktur(invoice([["A1", 2, "PCS", 111000], ["B2", 1, "KLG", 55500]], { subTotal: 277500, ppn: 27500, total: 277500 }), master);
-  assert.deepEqual(incl.compared.map((c) => [c.label, c.want, c.diff]), [["PPN", 27500, 0]]);
+  assert.deepEqual(incl.compared.map((c) => [c.label, c.want, c.diff]), [["DPP", 250000, 0], ["PPN", 27500, 0], ["Total", 277500, 0]]);
+  // Harga termasuk PPN, biaya kirim di luar PPN invoice: biaya kirim (÷ 1,11) dan PPN-nya ikut diharapkan
+  const inclShip = computeFaktur(invoice([["A1", 1, "PCS", 111000]], { subTotal: 111000, shipping: 11100, ppn: 11000, total: 122100 }), master);
+  assert.deepEqual(inclShip.compared.map((c) => [c.label, c.want, c.diff]), [["DPP", 110000, 0], ["PPN", 12100, 0], ["Total", 122100, 0]]);
   // Rumus PPN tidak dikenali: tidak ada yang dibandingkan
   assert.deepEqual(computeFaktur(invoice([["A1", 1, "PCS", 100000]], { subTotal: 100000, ppn: 5000, total: 105000 }), master).compared, []);
 });

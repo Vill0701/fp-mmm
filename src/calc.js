@@ -280,21 +280,27 @@ export function computeFaktur(invoice, master, settings = {}) {
     const want = Math.round(wantSen / 100);
     compared.push({ label, sen, want, diff: Math.round(sen / 100) - want });
   };
-  if (vat.mode === "exclusive") {
-    const expectedBase = toSen(sum.subTotal - sum.discount + sum.shipping);
-    if (totals.taxBaseSen !== expectedBase) {
+  if (vat.mode !== "unknown") {
+    const shippingLine = sum.shipping ? lines.at(-1) : null;
+    const shippingOutside = shippingLine && !vat.withShipping; // biaya kirim yang tidak tercakup PPN invoice
+    const expectedVat = toSen(sum.ppn) + (shippingOutside ? shippingLine.vatSen : 0);
+    // Harga Jual: belum termasuk PPN = Sub Total − Diskon + biaya kirim; termasuk PPN = (yang tercakup PPN invoice) − PPN invoice
+    const expectedBase = inclusive
+      ? toSen(sum.subTotal - sum.discount + (vat.withShipping ? sum.shipping : 0) - sum.ppn) + (shippingOutside ? shippingLine.taxBaseSen : 0)
+      : toSen(sum.subTotal - sum.discount + sum.shipping);
+    if (!inclusive && totals.taxBaseSen !== expectedBase) {
       check("error", `Total DPP faktur (${rupiah(totals.taxBaseSen)}) tidak sama dengan invoice (${rupiah(expectedBase)})`, { summary: "subTotal" });
     }
     compare("DPP", totals.taxBaseSen, expectedBase);
-  }
-  if (vat.mode !== "unknown") {
-    const shippingLine = sum.shipping ? lines.at(-1) : null;
-    const expectedVat = toSen(sum.ppn) + (shippingLine && !vat.withShipping ? shippingLine.vatSen : 0);
     const diff = totals.vatSen - expectedVat;
     if (diff === 0) check("ok", `PPN faktur sama dengan invoice (${rupiah(totals.vatSen)})`);
     else if (Math.abs(diff) <= tolerance) check("info", `PPN faktur ${rupiah(totals.vatSen)}, selisih pembulatan ${rupiah(diff)} dari invoice`);
     else check("warn", `PPN faktur ${rupiah(totals.vatSen)} berbeda ${rupiah(diff)} dari invoice (${rupiah(expectedVat)})`, { summary: "ppn" });
     compare("PPN", totals.vatSen, expectedVat);
+    // Harga Jual + PPN, dibandingkan per rupiah: jumlah dua angka yang tampil di Coretax
+    const want = Math.round(expectedBase / 100) + Math.round(expectedVat / 100);
+    const got = Math.round(totals.taxBaseSen / 100) + Math.round(totals.vatSen / 100);
+    compared.push({ label: "Total", sen: totals.taxBaseSen + totals.vatSen, want, diff: got - want });
   }
 
   // 7. Data master: pembeli, kode barang, satuan
